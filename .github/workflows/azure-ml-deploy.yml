@@ -1,0 +1,76 @@
+# .github/workflows/azure-ml-deploy.yml
+name: Train, Register, Deploy to Azure ML
+
+on:
+  push:
+    branches: [ main ]
+
+env:
+  MODEL_NAME: fastapi-demo-model
+  ENDPOINT_NAME: fastapi-demo-endpoint
+
+jobs:
+  train-register-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install Python deps (for train & tests)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Train model
+        run: python train.py
+
+      - name: Install jq (json parsing)
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Azure Login (use AZURE_CREDENTIALS secret)
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Install Azure ML CLI extension (ml)
+        run: |
+          az extension add -n ml || az extension update -n ml
+          az --version
+
+      - name: Register model with Azure ML
+        id: register_model
+        run: |
+          az ml model create --name $MODEL_NAME --path model --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --workspace-name ${{ secrets.AZURE_WORKSPACE }} -o json > registered_model.json
+          cat registered_model.json
+          MODEL_VERSION=$(jq -r '.version' registered_model.json)
+          echo "MODEL_VERSION=$MODEL_VERSION" >> $GITHUB_ENV
+          echo "Registered model version: $MODEL_VERSION"
+
+      - name: Generate deployment YAML (replace MODEL_REF)
+        run: |
+          MODEL_REF="azureml:${{ env.MODEL_NAME }}:${{ env.MODEL_VERSION }}"
+          echo "MODEL_REF=${MODEL_REF}"
+          sed "s|MODEL_REF|${MODEL_REF}|" azureml/deployment.yml.template > azureml/deployment.yml
+          echo "Created azureml/deployment.yml"
+          sed -n '1,200p' azureml/deployment.yml
+
+      - name: Create endpoint (idempotent)
+        run: |
+          az ml online-endpoint create --file azureml/endpoint.yml --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --workspace-name ${{ secrets.AZURE_WORKSPACE }} || true
+
+      - name: Deploy model to endpoint (create/update)
+        run: |
+          az ml online-deployment create --file azureml/deployment.yml --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --workspace-name ${{ secrets.AZURE_WORKSPACE }} --all-traffic
+
+      - name: Show endpoint & get scoring uri
+        run: |
+          az ml online-endpoint show -n ${{ env.ENDPOINT_NAME }} --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --workspace-name ${{ secrets.AZURE_WORKSPACE }} --query "{scoring_uri:scoring_uri}" -o json
+
+      - name: Invoke endpoint (test request)
+        run: |
+          az ml online-endpoint invoke --name ${{ env.ENDPOINT_NAME }} --request-file test/sample_request.json --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --workspace-name ${{ secrets.AZURE_WORKSPACE }}

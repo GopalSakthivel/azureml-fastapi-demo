@@ -1,0 +1,12 @@
+# azureml/deployment.yml.template
+$schema: https://azuremlschemas.azureedge.net/latest/managedOnlineDeployment.schema.json
+name: blue
+endpoint_name: fastapi-demo-endpoint
+model: MODEL_REF                  # << replaced in workflow with azureml:<model-name>:<version>
+code_configuration:
+  code: scoring
+  scoring_script: score.py
+environment:
+  conda_file: scoring/conda.yml
+instance_type: Standard_DS2_v2
+instance_count: 1
